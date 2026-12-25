@@ -1,5 +1,5 @@
 """
-Configuration constants and environment variables for the Kratix Foundry Discord Bot.
+Configuration constants and environment variables for the Foundry Platform Discord Bot.
 """
 
 import os

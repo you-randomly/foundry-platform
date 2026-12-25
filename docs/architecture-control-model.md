@@ -1,38 +1,46 @@
-# Master License Routing Architecture
+# License Lease & Reactive Routing Architecture
 
-This document describes the design and implementation of the Master License Routing Control model for Foundry VTT instances in Kratix.
+This document describes the control model for Foundry VTT license enforcement using **kro ResourceGraphDefinitions (RGDs)** and **Kubernetes Leases**.
 
 ## Overview
 
-The architecture centralizes all routing lifecycle management into the `FoundryLicense` Promise. This allows for atomic activation and deactivation of instances, ensuring that only one instance (or none) is "Active" for a given license at any time, while all instances remain reachable via a fallback standby page.
+Only one `FoundryInstance` per `FoundryLicense` may serve public Foundry traffic at a time. Instead of a central pipeline generating manifests for all instances, ownership is coordinated via a `coordination.k8s.io/v1` `Lease` owned by `FoundryLicense`, and each `FoundryInstance` reacts to that `Lease` via kro `externalRef`s.
 
 ## Component Roles
 
-### FoundryLicense (The Master)
-- **Authority**: Dictates which instance is `Active`.
-- **Manifest Generation**: Generates `HTTPRoute` and `DNSEndpoint` for **all** associated instances.
-- **Routing Logic**: 
-  - If `instance.name == license.activeInstanceName` → Route to `foundry-<name>` service.
-  - Otherwise → Route to `foundry-standby-page` service.
-- **Status Surfacing**: Maintains a registry of all instances and their current state.
+### `FoundryLicense` (RGD)
+- **Manages**: A Kubernetes `Lease` with the same name and namespace as the license.
+- **Signals intent**: Writes `foundry.platform/requested-instance` and `foundry.platform/switch-mode` (`block` or `force`) onto the `Lease` annotations.
+- **Surfaces status**: Exposes `activeInstance` (current `lease.spec.holderIdentity`), `requestedInstance`, `leaseDurationSeconds`, and `blockedReason`.
 
-### FoundryInstance (The Worker)
-- **Lifecycle**: Manages the deployment of the Foundry application and its NFS storage.
-- **Activation Trigger**: "Touches" the parent license during its own configuration to ensure routing manifests are updated immediately when the instance is created.
+### `FoundryInstance` (RGD)
+- **Reads**: Parent `FoundryLicense` and its `Lease` via kro `externalRef`.
+- **Manages**: Optional `PersistentVolumeClaim` (`storageBackend: pvc`), RBAC (`ServiceAccount`, `Role`, `RoleBinding`), `Deployment` (Foundry VTT + `monitor` sidecar), `Service`, `HTTPRoute`, and optional `DNSEndpoint`.
+- **Reactive routing**: The `HTTPRoute` default rule targets:
+  - `foundry-<name>:80` when `licenseLease.spec.holderIdentity == schema.metadata.name`
+  - `foundry-standby-page:80` otherwise
+- **Backup route**: `/__platform/backups/download` always routes to `foundry-<name>:80` so signed backup downloads remain accessible even when the instance is on standby.
+
+### Monitor Sidecar (`lib/foundry_lib/sidecar_monitor.py`)
+- Runs inside every `FoundryInstance` Pod on port `8080`, reverse-proxying HTTP and WebSocket traffic to Foundry VTT (`30000`).
+- Watches the `Lease` and coordinates safe acquire/renew/release transitions:
+  - If requested and the `Lease` is empty or expired, acquires the `Lease`.
+  - If currently holding the `Lease` and another instance is requested:
+    - In `force` mode, releases immediately.
+    - In `block` mode, evaluates connected players and recent activity; when users are connected or an active tab is open, runs an interactive presence challenge ("Are you still there?") through the proxy before releasing on unacknowledged timeout.
+- Never steals a valid `Lease` held by another instance.
 
 ---
 
 ## State Machine: Instance Activation
 
-The following diagram illustrates the state transition of a `FoundryInstance` identity route as controlled by the `FoundryLicense`.
-
 ```mermaid
 stateDiagram-v2
     [*] --> Standby: Instance Created
-    
-    state "Instance Identity Route" as Route {
-        Standby --> Active: License.activeInstanceName == Instance.Name
-        Active --> Standby: License.activeInstanceName != Instance.Name
+
+    state "Instance Default HTTPRoute" as Route {
+        Standby --> Active: Lease.spec.holderIdentity == Instance.Name
+        Active --> Standby: Lease.spec.holderIdentity != Instance.Name
     }
 
     state Standby {
@@ -42,7 +50,7 @@ stateDiagram-v2
 
     state Active {
         direction ltr
-        B2: Backend = foundry-test-instance
+        B2: Backend = foundry-<name>
     }
 
     Route --> [*]: Instance Deleted
@@ -50,39 +58,40 @@ stateDiagram-v2
 
 ---
 
-## Sequence Diagram: Manual Switchover
-
-This diagram shows the message flow when a user updates the `FoundryLicense` to switch the active instance.
+## Sequence Diagram: Switchover with Lease Coordination
 
 ```mermaid
 sequenceDiagram
     actor User
-    participant FL as FoundryLicense (CRD)
-    participant FLP as License Pipeline
-    participant FI1 as Instance A (Active)
-    participant FI2 as Instance B (Standby)
-    participant GW as Gateway (HTTPRoutes)
+    participant FL as FoundryLicense (RGD)
+    participant Lease as K8s Lease
+    participant SidecarA as Instance A Sidecar
+    participant SidecarB as Instance B Sidecar
+    participant KRO as kro Controller
+    participant Route as HTTPRoutes
 
-    User->>FL: Update activeInstanceName to "Instance B"
-    FL->>FLP: Trigger Reconcile
-    
-    Note over FLP: List all instances for License
-    
-    FLP->>GW: Update Route A -> Standby Page
-    FLP->>GW: Update Route B -> Instance B Service
-    
-    FLP->>FL: Update Status: Instance A (Standby), Instance B (Active)
-    
-    Note over GW: Traffic to Instance A Host now sees Standby Page
-    Note over GW: Traffic to Instance B Host now sees Foundry VTT
+    User->>FL: Update spec.activeInstanceName to "instance-b"
+    FL->>Lease: Update annotation requested-instance="instance-b"
+    SidecarA->>Lease: Sees requested-instance != "instance-a"
+
+    alt switchMode == "force" or safe to interrupt
+        SidecarA->>Lease: Release holderIdentity
+    else switchMode == "block" and active users present
+        SidecarA->>SidecarA: Issue presence prompt / record blocked reason
+        Note over SidecarA: Wait until users leave, release, or challenge expires
+        SidecarA->>Lease: Release holderIdentity
+    end
+
+    SidecarB->>Lease: Acquire holderIdentity="instance-b"
+    Lease-->>KRO: externalRef update triggers reconcile
+    KRO->>Route: Update instance-a -> foundry-standby-page
+    KRO->>Route: Update instance-b -> foundry-instance-b
 ```
 
 ---
 
-## Technical Implementation Details
+## Password Management (`FoundryPassword` RGD)
 
-### License "Touch" Mechanism
-To ensure zero-wait routing when a new instance is created, the `FoundryInstance` pipeline performs a "touch" on its parent `FoundryLicense` by applying the `kratix.io/manual-reconciliation: "true"` label. Kratix watches for this label and triggers the License's configuration pipeline, which then detects the new instance and generates its identity route. Kratix automatically removes this label after scheduling the reconciliation.
-
-### Master Routing Logic
-The license pipeline use the `kubernetes` Python client to list all instances associated with the license. For each match, it generates an `HTTPRoute` manifest with a conditional `backendRef` (pointing to either the instance service or the standby page).
+- `FoundryPassword` creates an ESO `ExternalSecret` referencing the shared `ClusterGenerator` named `foundry-password` (`kro/cluster-generator.yaml`).
+- Updating `spec.rotateRequestedAt` sets the `force-sync` annotation on the `ExternalSecret` to regenerate the secret (`adminPassword`).
+- Instances default to secret `foundry-password-<instance-name>` unless `spec.adminPasswordSecretRef.name` is explicitly provided.

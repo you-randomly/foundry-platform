@@ -1,186 +1,127 @@
-# Kratix Foundry Platform Setup Guide
+# Foundry Platform Setup Guide
 
-This guide explains how to set up the Kratix Foundry platform for managing Foundry VTT instances.
+This guide explains how to deploy **Foundry Platform** using [kro](https://kro.run/), FluxCD, Gateway API, and External Secrets Operator (ESO).
 
 ## Prerequisites
 
-The following components must be installed in your Kubernetes cluster:
+The following components should be installed in your Kubernetes cluster:
 
-| Component | Purpose | Version |
-|-----------|---------|---------|
-| [Kratix](https://kratix.io/) | Promise-based platform orchestration | Latest |
-| [FluxCD](https://fluxcd.io/) | GitOps delivery from Kratix StateStore | Latest |
-| [cert-manager](https://cert-manager.io/) | Certificate management (Kratix dependency) | v1.16+ |
-| [Gateway API](https://gateway-api.sigs.k8s.io/) | HTTPRoute CRDs for ingress | v1.2+ |
-| [Envoy Gateway](https://gateway.envoyproxy.io/) | Gateway implementation | v1.2+ |
+| Component | Purpose | Notes |
+|-----------|---------|-------|
+| [kro](https://kro.run/) | Reconciles `FoundryLicense`, `FoundryInstance`, and `FoundryPassword` RGDs | `0.9.x`, requires `CELOmitFunction: true` feature gate |
+| [FluxCD](https://fluxcd.io/) | GitOps delivery of `deploy/kro` | Syncs RGDs, `ClusterGenerator`, standby page, and Discord bot |
+| [Gateway API](https://gateway-api.sigs.k8s.io/) | `HTTPRoute` CRDs and a Gateway implementation (e.g. Cilium Gateway) | Handles active/standby routing |
+| [External Secrets Operator](https://external-secrets.io/) | `ExternalSecret` and `ClusterGenerator` (`Password`) | Required for `FoundryPassword` and credential sync |
 
 ### Optional Components
 
 | Component | Purpose |
 |-----------|---------|
-| [external-dns](https://github.com/kubernetes-sigs/external-dns) | Automatic DNS from DNSEndpoint resources |
-| NFS Server | Shared storage backend (if using `storageBackend: nfs`) |
+| [external-dns](https://github.com/kubernetes-sigs/external-dns) | Creates DNS records from `DNSEndpoint` resources when `gateway.publicIP` is set |
+| NFS Server | Persistent storage backend when `storageBackend: nfs` (default) |
 
-> **Note:** For local development (OrbStack/Kind), use `storageBackend: pvc` as these environments typically lack NFS kernel modules required for `storageBackend: nfs`.
+> **Note:** For clusters without NFS access, set `storageBackend: pvc` on each `FoundryInstance`.
 
-## Quick Start (OrbStack)
+## 1. Install kro via FluxCD
 
-For local development with OrbStack's built-in Kubernetes:
+Apply the reference `HelmRepository` and `HelmRelease` (from `oci://registry.k8s.io/kro/charts`):
 
 ```bash
-./scripts/setup-orbstack-env.sh
+kubectl apply -f deploy/flux/kro-helmrelease.yaml
+kubectl wait --for=condition=Ready helmrelease/kro -n kro-system --timeout=180s
 ```
 
-This script installs all prerequisites and configures the environment automatically.
+The `CELOmitFunction: true` feature gate is required because the RGDs use CEL `omit()` expressions for conditional fields (such as switching between `nfs` and `pvc` volumes and optional annotations/labels).
 
-## Manual Installation
+## 2. Deploy Foundry Platform via FluxCD
 
-### 1. Install cert-manager
+Apply the reference `GitRepository` and `Kustomization` pointing at `./deploy/kro`:
 
 ```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.16.2/cert-manager.yaml
-kubectl wait --for=condition=available deployment/cert-manager-webhook -n cert-manager --timeout=120s
+kubectl apply -f deploy/flux/foundry-kustomization.yaml
 ```
 
-### 2. Install Kratix
+This deploys:
+- `kro/cluster-generator.yaml` — ESO `ClusterGenerator` (`foundry-password`)
+- `kro/rgd-foundry-license.yaml` — `FoundryLicense` RGD
+- `kro/rgd-foundry-password.yaml` — `FoundryPassword` RGD
+- `kro/rgd-foundry-instance.yaml` — `FoundryInstance` RGD
+- `deploy/kro/foundry-standby-page.yaml` — `foundry-standby-page` Deployment/Service, `foundry-controller` RBAC, and `ReferenceGrant`
+- `deploy/kro/foundry-discord-bot.yaml` — `foundry-discord-bot` Deployment and RBAC in `foundry-bot`
+
+## 3. Configure Required Secrets
+
+### Foundry Credentials & License (`foundry-vtt` namespace)
+
+Create these secrets directly or via ESO `ExternalSecret`:
 
 ```bash
-kubectl apply -f https://github.com/syntasso/kratix/releases/latest/download/kratix.yaml
-kubectl wait --for=condition=available deployment/kratix-platform-controller-manager -n kratix-platform-system --timeout=180s
-```
-
-### 3. Install FluxCD
-
-```bash
-kubectl apply -f https://github.com/fluxcd/flux2/releases/latest/download/install.yaml
-kubectl wait --for=condition=available deployment/source-controller -n flux-system --timeout=120s
-```
-
-### 4. Install Gateway API + Envoy Gateway
-
-```bash
-# Gateway API CRDs
-kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml
-
-# Envoy Gateway
-kubectl apply --server-side -f https://github.com/envoyproxy/gateway/releases/download/v1.2.5/install.yaml
-kubectl wait --for=condition=available deployment/envoy-gateway -n envoy-gateway-system --timeout=120s
-```
-
-### 5. Configure Kratix StateStore
-
-Apply the MinIO-based state store and Destination:
-
-```bash
-kubectl apply -f manifests/infrastructure.yaml
-```
-
-### 6. Create Gateway
-
-```bash
-kubectl create namespace foundry-vtt
-
-# Create TLS certificate (self-signed for dev)
-openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
-  -keyout /tmp/gateway.key -out /tmp/gateway.crt \
-  -subj "/CN=*.k8s.orb.local" \
-  -addext "subjectAltName=DNS:*.k8s.orb.local"
-
-kubectl create secret tls gateway-tls \
-  --cert=/tmp/gateway.crt --key=/tmp/gateway.key \
-  -n foundry-vtt
-
-kubectl apply -f manifests/gateway.yaml
-```
-
-### 7. Build Pipeline Images
-
-```bash
-# From repository root
-docker build -t kratix-foundry-instance-configure:dev \
-  -f promises/foundry-instance/configure-pipeline/Dockerfile .
-
-docker build -t kratix-foundry-license-configure:dev \
-  -f promises/foundry-license/configure-pipeline/Dockerfile .
-```
-
-> **Note:** For Kind clusters, load images with `kind load docker-image <image> --name <cluster>`.
-
-### 8. Install Promises
-
-```bash
-kubectl apply -f manifests/foundry-standby-page.yaml
-kubectl apply -f promises/foundry-license/promise.yaml
-kubectl apply -f promises/foundry-instance/promise.yaml
-```
-
-## Creating Resources
-
-### 1. Create Secrets
-
-```bash
-# Foundry credentials
+# Shared Foundry login credentials
 kubectl create secret generic foundry-credentials \
   -n foundry-vtt \
   --from-literal=username=admin \
   --from-literal=password=<password> \
   --from-literal=adminPassword=<admin-key>
 
-# Foundry license
-kubectl create secret generic foundry-license-secret \
+# Foundry VTT license key
+kubectl create secret generic foundry-license \
   -n foundry-vtt \
   --from-literal=license-key=<your-license-key>
 ```
 
-### 2. Create a License
+### Discord Bot Secret (`foundry-bot` namespace)
+
+Create `discord-bot-secrets` in `foundry-bot` (see the commented example at the bottom of `deploy/kro/foundry-discord-bot.yaml`):
+- `DISCORD_BOT_TOKEN` (required)
+- `DISCORD_GUILD_ID` (optional, for instant slash-command sync in a guild)
+
+## 4. Create a License and Instance
+
+Apply the sample resources (adjust gateway, domain, and storage settings for your cluster):
 
 ```bash
 kubectl apply -f examples/foundry-license.yaml
-```
-
-### 3. Create an Instance
-
-```bash
 kubectl apply -f examples/foundry-instance.yaml
 ```
+
+See [examples/](../examples/) and [deploy/examples/foundry-license-example.yaml](../deploy/examples/foundry-license-example.yaml) for reference manifests.
 
 ## Verification
 
 ```bash
-# Check Promises are installed
-kubectl get promises
-
-# Check Kratix state store
-kubectl get buckets -n kratix-platform-system
+# Check kro RGDs are Active
+kubectl get resourcegraphdefinitions
 
 # Check FluxCD sync
-kubectl get kustomization -n flux-system
+kubectl get gitrepository foundry-platform -n flux-system
+kubectl get kustomization foundry-platform -n flux-system
 
-# Check instances
-kubectl get foundryinstances -n foundry-vtt
-kubectl get foundrylicenses -n foundry-vtt
+# Check licenses, leases, and instances
+kubectl get foundrylicenses,leases,foundryinstances -n foundry-vtt
 
-# Check routing
-kubectl get httproute -n foundry-vtt
-kubectl get gateway -n foundry-vtt
+# Check routing and workloads
+kubectl get httproutes -n foundry-vtt
+kubectl get pods -n foundry-vtt
+kubectl get pods -n foundry-bot
 ```
 
 ## Troubleshooting
 
-### Pipeline not running
-Check Kratix controller logs:
+### RGD not becoming Active
+Check kro controller logs and verify the `CELOmitFunction` feature gate is enabled:
 ```bash
-kubectl logs -n kratix-platform-system deploy/kratix-platform-controller-manager
+kubectl logs -n kro-system -l app.kubernetes.io/name=kro
 ```
 
-### Routes not updating
-Manually trigger license reconciliation:
+### Instance not taking over the Lease
+Inspect the Lease annotations and monitor sidecar logs:
 ```bash
-kubectl label foundrylicense <name> -n foundry-vtt kratix.io/manual-reconciliation=true
+kubectl get lease <license-name> -n foundry-vtt -o yaml
+kubectl logs -n foundry-vtt deploy/foundry-<instance-name> -c monitor
 ```
 
 ### FluxCD not syncing
-Check Kustomization status:
+Check the Kustomization status:
 ```bash
-kubectl get kustomization -n flux-system -o yaml
+kubectl get kustomization foundry-platform -n flux-system -o yaml
 ```

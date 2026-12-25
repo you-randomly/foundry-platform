@@ -85,7 +85,7 @@ class StatusCog(commands.Cog):
                     description='No instances found. Use `/vtt-create` to create one.',
                     color=discord.Color.blue()
                 )
-                embed.set_footer(text='Powered by Kratix Foundry')
+                embed.set_footer(text='Powered by Foundry Platform')
                 await interaction.followup.send(embed=embed)
                 return
             
@@ -148,7 +148,7 @@ class StatusCog(commands.Cog):
                 description='\n'.join(summary_lines),
                 color=discord.Color.blue()
             )
-            embed.set_footer(text='Use /vtt-status <instance> for details • Powered by Kratix Foundry')
+            embed.set_footer(text='Use /vtt-status <instance> for details • Powered by Foundry Platform')
             await interaction.followup.send(embed=embed)
     
     @vtt_status.autocomplete('instance')

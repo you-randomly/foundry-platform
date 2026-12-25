@@ -1,7 +1,0 @@
-apiVersion: marketplace.kratix.io/v1alpha1
-kind: redis
-metadata:
-  name: my-redis
-  namespace: default
-spec:
-  size: small

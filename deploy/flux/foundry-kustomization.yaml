@@ -2,11 +2,11 @@
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:
-  name: kratix-foundry
+  name: foundry-platform
   namespace: flux-system
 spec:
   interval: 5m
-  url: https://github.com/you-randomly/kratix-foundry.git
+  url: https://github.com/you-randomly/foundry-platform.git
   ref:
     branch: main
 ---
@@ -23,7 +23,7 @@ spec:
   wait: true
   sourceRef:
     kind: GitRepository
-    name: kratix-foundry
+    name: foundry-platform
   path: ./deploy/kro
   dependsOn:
     - name: kro

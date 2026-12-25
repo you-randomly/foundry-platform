@@ -1,54 +1,64 @@
-# Foundry VTT License-Managed Platform
+# Foundry Platform Usage Guide
 
-A Kratix-based platform for managing Foundry VTT instances with automated license compliance.
+A [kro](https://kro.run/)-based platform for managing Foundry VTT instances with automated license compliance via Kubernetes Leases.
 
 ## Overview
 
 This platform enforces Foundry VTT's licensing requirement that only one instance per license can be publicly accessible at a time. It provides:
 
-- **License tracking** via `FoundryLicense` resources
-- **Instance management** via `FoundryInstance` resources
-- **Automatic routing** - active instances serve Foundry, standby instances show a landing page
-- **Self-service switchover** with player detection
+- **License management** via `FoundryLicense` (creates a `coordination.k8s.io/v1` `Lease`)
+- **Instance provisioning** via `FoundryInstance` (Deployment with monitor/proxy sidecar, Service, `HTTPRoute`, optional PVC and `DNSEndpoint`)
+- **Password generation & rotation** via `FoundryPassword` (ESO `ExternalSecret` backed by `ClusterGenerator`)
+- **Reactive routing** — when a `FoundryInstance` holds the license `Lease`, its `HTTPRoute` points to `foundry-<name>`; otherwise it points to `foundry-standby-page`
+- **Safe switchovers** with player detection, active connection checks, and an interactive "Are you still there?" presence prompt
+- **Discord bot integration** for status, create, update, password management, backup archives, and deletion
 
-## Quick Start
+## Creating Resources
 
-### 1. Install Kratix
-
-Apply the Kratix ArgoCD application:
-
-```bash
-kubectl apply -f manifests/kratix.yaml
-```
-
-### 2. Install the Promises
-
-```bash
-kubectl apply -f promises/foundry-license/promise.yaml
-kubectl apply -f promises/foundry-instance/promise.yaml
-```
-
-### 3. Deploy the Standby Page
-
-```bash
-kubectl apply -f manifests/foundry-standby-page.yaml
-```
-
-### 4. Create a License
+### 1. Create a `FoundryLicense`
 
 ```yaml
 apiVersion: foundry.platform/v1alpha1
 kind: FoundryLicense
 metadata:
   name: my-license
+  namespace: foundry-vtt
 spec:
   licenseSecretRef:
-    name: foundry-secrets
+    name: foundry-license
     key: license-key
+  activeInstanceName: main-campaign
+  switchMode: block  # "block" (default) or "force"
+  leaseDurationSeconds: 60
+  gateway:
+    parentRef:
+      name: cilium-gateway-external
+      namespace: default
+    dnsTarget: "203.0.113.10"
+    publicIP: "203.0.113.10"   # Optional; creates DNSEndpoint when non-empty
+    baseDomain: "foundry.example.com"
   owner: "gm@example.com"
 ```
 
-### 5. Create Instances
+### 2. Create a `FoundryPassword` (Optional)
+
+If `adminPasswordSecretRef.name` is omitted on a `FoundryInstance`, it defaults to the secret `foundry-password-<instance-name>`.
+
+```yaml
+apiVersion: foundry.platform/v1alpha1
+kind: FoundryPassword
+metadata:
+  name: foundry-password-main-campaign
+  namespace: foundry-vtt
+spec:
+  type: instance  # "default" or "instance"
+  instanceRef:
+    name: main-campaign
+```
+
+To force regeneration, update `spec.rotateRequestedAt` to a new timestamp string (this sets the `force-sync` annotation on the managed `ExternalSecret`).
+
+### 3. Create a `FoundryInstance`
 
 ```yaml
 apiVersion: foundry.platform/v1alpha1
@@ -60,113 +70,74 @@ spec:
   licenseRef:
     name: my-license
   foundryVersion: "13.347.0"
-  storageBackend: pvc  # or nfs
+  resources:
+    cpu: "100m"
+    memory: "256Mi"
+  storageBackend: pvc  # "nfs" (default) or "pvc"
+  pvcStorageSize: "10Gi"
+  proxySSL: true
+  proxyPort: 443
 ```
 
 ## Instance Configuration
 
-### Activation
+### Activation & Switchover Modes
 
-Instances are activated/deactivated via the parent `FoundryLicense.spec.activeInstanceName` field, not directly on the instance.
+Instances are requested to become active via `FoundryLicense.spec.activeInstanceName`, not directly on the `FoundryInstance`. The `FoundryLicense` RGD writes two annotations onto its `Lease`:
+- `foundry.platform/requested-instance`
+- `foundry.platform/switch-mode` (`block` or `force`)
 
-### Storage Backend
+Behavior when a switch is requested:
+- **`block` (default)**: The current holder only releases the Lease when safe to interrupt (no connected players/activity, or after an unacknowledged presence challenge expires).
+- **`force`**: The current holder immediately releases the Lease so the requested instance can take over.
+
+### Storage Backends
 
 | Value | Description |
 |-------|-------------|
-| `nfs` | Uses shared NFS storage (default) |
-| `pvc` | Creates a dedicated PersistentVolumeClaim |
+| `nfs` | Mounts NFS server (`nfsServer`, default `192.168.200.184`) at `nfsBasePath` or `/volume1/foundry/instances/<name>` |
+| `pvc` | Creates a `ReadWriteOnce` `PersistentVolumeClaim` named `foundry-<name>-data` sized to `pvcStorageSize` |
 
-### Volume Modes
+## Monitor Sidecar & Reverse Proxy
 
-Each of `plugins` and `worlds` can be configured independently:
+Each `FoundryInstance` runs a `monitor` sidecar container (`python3 -m foundry_lib.sidecar_monitor`) on port `8080` in front of Foundry VTT:
 
-| Mode | Description |
-|------|-------------|
-| `new` | Creates empty NFS folder (default) |
-| `cloned` | Copies from another instance at creation time |
-| `shared` | RW mount of a shared pool |
+- **Health check**: `/__platform/healthz`
+- **Lease coordination**: Acquires, renews, and releases the license `Lease` based on `foundry.platform/requested-instance` and `foundry.platform/switch-mode`
+- **Presence prompt**: Injects a lightweight prompt into Foundry responses during contended switches so active users can acknowledge and snooze a handover
+- **Backup streaming**: Serves signed backup downloads at `/__platform/backups/download` (routed directly to `foundry-<name>` even when the instance is on standby)
 
-**Transition rules:**
-- `new` → `shared`: Only at creation
-- `cloned` → `shared`: Only at creation  
-- `shared` → `cloned`: Anytime (copies data to new folder)
+## Discord Bot Commands
 
-### Shared Volume Configuration
+See [discord-bot/SETUP.md](../discord-bot/SETUP.md) for setup details. Available commands:
+- `/vtt-help` — Command help
+- `/vtt-status` — View instance status, active/standby state, and Lease holder
+- `/vtt-create` — Create a new `FoundryInstance`
+- `/vtt-update` — Switch active instance or update configuration
+- `/vtt-backup` — Request a backup archive sent via DM with signed download link
+- `/vtt-password` — Show or rotate admin passwords
+- `/vtt-delete` — Delete an instance you created
 
-```yaml
-plugins:
-  mode: shared
-  # Option 1: Share with another instance
-  sharedWithInstance: main-campaign
-  # Option 2: Explicit NFS path
-  # sharedNfsPath: "/volume1/foundry/shared/plugins-pool-a"
-```
+## Status Fields
 
-## Real-time Status Monitoring
-
-Each instance automatically receives a `monitor` sidecar container that polls the Foundry VTT API every 60 seconds.
-
-### Reported Fields
-
-| Field | Description |
-|-------|-------------|
-| `connectedPlayers` | Number of currently logged-in users |
-| `activeWorld` | Name of the active world (e.g. `standby-world`) |
-| `lastSidecarUpdate` | Timestamp of the last successful poll |
-
-## Switchover Modes
+- **`FoundryLicense.status`**: `activeInstance`, `requestedInstance`, `leaseDurationSeconds`, `blockedReason`
+- **`FoundryInstance.status`**: `phase`, `isActive`, `leaseHolder`, `requestedHolder`
+- **`FoundryPassword.status`**: `phase`, `ready`, `message`, `secretName`, `lastRefreshed`
 
 ## Directory Structure
 
 ```
-kratix-foundry/
-├── manifests/
-│   ├── kratix.yaml                  # Kratix installation
-│   └── foundry-standby-page.yaml    # Standby page deployment
-├── promises/
-│   ├── foundry-license/             # License Promise
-│   └── foundry-instance/            # Instance Promise
-├── standby-page/                    # Standby page web app
-├── examples/                        # Example resources
-└── docs/
-    └── usage.md                     # This file
-```
-
-## Building Pipeline Images
-
-Both pipelines are implemented in Python. Since they share a common library (`lib/foundry_lib`), you must build them from the repository root:
-
-```bash
-# License pipeline
-docker build -t kratix-foundry-license-configure:dev -f promises/foundry-license/configure-pipeline/Dockerfile .
-
-# Instance pipeline
-docker build -t kratix-foundry-instance-configure:dev -f promises/foundry-instance/configure-pipeline/Dockerfile .
-```
-
-### Local Testing (Orbstack/Kind)
-
-For local testing, the images built above are automatically available if using Orbstack's built-in Kubernetes. If using Kind, load them manually:
-
-```bash
-kind load docker-image kratix-foundry-license-configure:dev --name kratix-test
-kind load docker-image kratix-foundry-instance-configure:dev --name kratix-test
-```
-
-*Note: Replace `kratix-test` with your actual Kind cluster name.*
-
-## NFS Structure
-
-All instance data is stored on NFS at `192.168.200.184`:
-
-```
-/volume1/foundry/
-├── instances/           # Per-instance data (auto-created)
-│   ├── main-campaign/
-│   └── backup/
-├── shared/              # Shared volume pools
-│   ├── plugins/
-│   └── worlds/
-└── cloned/              # Point-in-time clones
-    └── main-20251221/
+foundry-platform/
+├── kro/                 # kro ResourceGraphDefinitions & ClusterGenerator
+├── deploy/
+│   ├── kro/             # FluxCD deployment path (RGDs, standby page, Discord bot)
+│   ├── flux/            # Reference FluxCD Kustomization & kro HelmRelease
+│   └── examples/        # Example production FoundryLicense manifest
+├── lib/foundry_lib/     # Shared sidecar library (activity, backup, presence, proxy, monitor)
+├── sidecar/             # Sidecar monitor Dockerfile
+├── standby-page/        # Standby landing page & API server
+├── discord-bot/         # Standalone Discord bot
+├── examples/            # Sample FoundryLicense & FoundryInstance manifests
+├── docs/                # Platform documentation
+└── tests/               # Unit tests
 ```

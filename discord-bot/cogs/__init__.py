@@ -1,5 +1,5 @@
 """
-Cog modules for the Kratix Foundry Discord Bot.
+Cog modules for the Foundry Platform Discord Bot.
 """
 
 # List of cog module paths to load
