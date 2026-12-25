@@ -24,7 +24,7 @@ spec:
       proxyPort: integer | default=443
       adminPasswordSecretRef:
         name: string | default="" description="Secret containing adminPassword key"
-      monitorImage: string | default="ghcr.io/you-randomly/kratix-foundry/sidecar:latest"
+      monitorImage: string | default="ghcr.io/you-randomly/foundry-platform/sidecar:latest"
     status:
       phase: '${deployment.status.availableReplicas > 0 ? "Ready" : "Pending"}'
       isActive: '${has(licenseLease.spec.holderIdentity) && licenseLease.spec.holderIdentity == schema.metadata.name}'

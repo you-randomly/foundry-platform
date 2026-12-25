@@ -105,7 +105,7 @@ spec:
       serviceAccountName: foundry-discord-bot
       containers:
         - name: bot
-          image: ghcr.io/you-randomly/kratix-foundry/discord-bot:latest
+          image: ghcr.io/you-randomly/foundry-platform/discord-bot:latest
           imagePullPolicy: Always
           env:
             - name: PYTHONUNBUFFERED
