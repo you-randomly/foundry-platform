@@ -1,95 +1,106 @@
-# Kratix Foundry
+# Foundry Platform
 
-A Kratix Promise-based platform for deploying and managing Foundry VTT instances with GitOps via FluxCD.
-
-## Quick Start
-
-```bash
-# Set up the development environment (creates Kind cluster with all dependencies)
-./scripts/setup-dev-env.sh
-
-# In a separate terminal, enable LoadBalancer IPs for Kind
-sudo cloud-provider-kind --enable-lb-port-mapping
-
-# Check status
-kubectl get promises
-kubectl get gateway -n foundry-vtt
-kubectl get kustomization -n flux-system
-```
-
-> **Note:** `cloud-provider-kind` is required to assign external IPs to LoadBalancer services.
-> Install it from: https://github.com/kubernetes-sigs/cloud-provider-kind
-
-For detailed prerequisites and manual installation steps, see [docs/SETUP.md](docs/SETUP.md).
+A [kro](https://kro.run/) ResourceGraphDefinition (RGD) platform for deploying and managing Foundry VTT instances with Kubernetes Lease coordination, External Secrets Operator, Gateway API routing, and GitOps via FluxCD.
 
 ## Architecture
 
-┌─────────────────────────────────────────────────────────────────────┐
-│                         Kubernetes Cluster                          │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                     │
-│  FoundryLicense ──▶ Kratix ──▶ MinIO Bucket ◀── FluxCD             │
-│  FoundryInstance              (kratix)           │                  │
-│                                                  ▼                  │
-│                                          Deployment (w/ Monitor)    │
-│                                          ├── Service                │
-│                                          ├── HTTPRoute              │
-│                                          └── DNSEndpoint            │
-└─────────────────────────────────────────────────────────────────────┘
+```
+FoundryLicense (RGD)  ──► Lease (coordination.k8s.io/v1)
+                              ▲
+                              │ acquires / renews / releases
+FoundryInstance (RGD) ──► Deployment (Foundry VTT + monitor sidecar/proxy)
+  ├── reads FoundryLicense & Lease via externalRef
+  ├── Service (ClusterIP -> sidecar port 8080)
+  ├── HTTPRoute (routes to foundry-<name> when Lease holder matches, else foundry-standby-page)
+  ├── DNSEndpoint (optional, when license.spec.gateway.publicIP is set)
+  └── PersistentVolumeClaim (optional, when storageBackend is "pvc")
+
+FoundryPassword (RGD) ──► ExternalSecret ──► ClusterGenerator (foundry-password)
 ```
 
-The platform now uses **Python-based pipelines** and a **Real-time Status Monitor** sidecar for improved reliability and visibility.
+Each `FoundryInstance` runs a Python monitor sidecar (`sidecar/`, powered by `lib/foundry_lib/`) that:
+- Coordinates active license ownership using a Kubernetes `Lease` (with `block` and `force` switch modes)
+- Reverse-proxies HTTP/WebSocket traffic to Foundry VTT with an interactive presence prompt ("Are you still there?") during contended switches
+- Tracks connected players and active world activity
+- Streams signed backup archives for Discord bot `/vtt-backup` requests
 
-## Promises
+## Repository Layout
 
-### FoundryLicense
-Manages license keys for Foundry VTT. Each license can have one active instance at a time.
+```
+foundry-platform/
+├── .github/workflows/
+│   └── build-images.yaml        # Unit tests + GHCR builds (sidecar, standby-page, discord-bot)
+├── kro/                         # kro ResourceGraphDefinitions & ESO ClusterGenerator
+│   ├── kustomization.yaml
+│   ├── cluster-generator.yaml
+│   ├── rgd-foundry-license.yaml
+│   ├── rgd-foundry-instance.yaml
+│   └── rgd-foundry-password.yaml
+├── deploy/
+│   ├── kro/                     # Production FluxCD Kustomization path (RGDs + standby page + bot)
+│   ├── flux/                    # Reference FluxCD GitRepository/Kustomization & kro HelmRelease
+│   └── examples/                # Example production FoundryLicense manifest
+├── lib/foundry_lib/             # Shared Python library for sidecar monitor, proxy, presence, backup
+├── sidecar/Dockerfile           # Sidecar monitor container image
+├── standby-page/                # Node.js standby landing page & API server
+├── discord-bot/                 # Standalone Discord bot (cogs for status/create/update/password/backup/delete)
+├── examples/                    # Sample FoundryLicense and FoundryInstance CRs
+├── docs/                        # Setup, usage, architecture, and planned features
+└── tests/                       # Python unit tests
+```
 
-### FoundryInstance  
-Deploys a Foundry VTT instance with:
-- NFS or PVC storage backend
-- HTTPRoute for ingress
-- DNSEndpoint for external-dns
-- Standby page when not active
+## Quick Start (FluxCD + kro)
 
-## Development
+1. Install kro (with the `CELOmitFunction` feature gate enabled):
+   ```bash
+   kubectl apply -f deploy/flux/kro-helmrelease.yaml
+   ```
+2. Sync the platform manifests from `./deploy/kro`:
+   ```bash
+   kubectl apply -f deploy/flux/foundry-kustomization.yaml
+   ```
+3. Verify resources:
+   ```bash
+   kubectl get resourcegraphdefinitions
+   kubectl get kustomization foundry-platform -n flux-system
+   kubectl get pods -n foundry-vtt
+   kubectl get pods -n foundry-bot
+   ```
 
-Both pipelines are implemented in Python. Since they share a common library (`lib/foundry_lib`), you must build them from the repository root:
+See [docs/SETUP.md](docs/SETUP.md) for full prerequisites and secret configuration, and [docs/usage.md](docs/usage.md) for managing licenses, instances, passwords, and backups.
+
+## Container Images
+
+GitHub Actions (`.github/workflows/build-images.yaml`) builds and publishes three images to GHCR:
+- `ghcr.io/you-randomly/foundry-platform/sidecar`
+- `ghcr.io/you-randomly/foundry-platform/standby-page`
+- `ghcr.io/you-randomly/foundry-platform/discord-bot`
+
+## Development & Testing
+
+### Run Unit Tests
 
 ```bash
-# Rebuild pipeline images (run from root)
-docker build -t kratix-foundry-instance-configure:dev -f promises/foundry-instance/configure-pipeline/Dockerfile .
-docker build -t kratix-foundry-license-configure:dev -f promises/foundry-license/configure-pipeline/Dockerfile .
+pip install --no-cache-dir aiohttp
+python3 -m unittest discover -s tests -v
+```
 
-# Re-apply Promises
-kubectl apply -f promises/foundry-license/promise.yaml
-kubectl apply -f promises/foundry-instance/promise.yaml
+### Validate Kustomize Manifests
 
-# Test with example resources
-kubectl apply -f examples/foundry-license.yaml
-kubectl apply -f examples/foundry-instance.yaml
+```bash
+kubectl kustomize deploy/kro
+```
+
+### Local Image Builds
+
+Build the sidecar image from the repository root (it copies `lib/foundry_lib`):
+
+```bash
+docker build -t foundry-platform-sidecar:dev -f sidecar/Dockerfile .
+docker build -t foundry-platform-standby-page:dev -f standby-page/Dockerfile standby-page
+docker build -t foundry-platform-discord-bot:dev -f discord-bot/Dockerfile discord-bot
 ```
 
 ### Discord Bot
 
-The Discord bot lives in `discord-bot/` and shares the `lib/foundry_lib` library with the pipelines.
-
-```bash
-# Set up the bot
-cd discord-bot
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-
-# Configure (copy .env.example to .env and add your bot token)
-cp .env.example .env
-
-# Run the bot
-python bot.py
-```
-
-## Cleanup
-
-```bash
-kind delete cluster --name kratix-foundry-dev
-```
+The Discord bot lives in `discord-bot/` as a standalone Python package. See [discord-bot/SETUP.md](discord-bot/SETUP.md) for setup and commands.

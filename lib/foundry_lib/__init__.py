@@ -1,1 +1,1 @@
-# Shared library for Foundry VTT Kratix Pipelines
+# Shared library for Foundry Platform sidecar components

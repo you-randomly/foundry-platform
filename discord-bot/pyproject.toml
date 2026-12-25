@@ -1,7 +1,7 @@
 [project]
-name = "kratix-foundry-discord-bot"
+name = "foundry-platform-discord-bot"
 version = "0.1.0"
-description = "Discord bot for managing Foundry VTT instances via Kratix"
+description = "Discord bot for managing Foundry VTT instances via kro"
 requires-python = ">=3.10"
 dependencies = [
     "discord.py>=2.3.0",

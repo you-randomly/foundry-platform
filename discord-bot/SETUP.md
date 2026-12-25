@@ -1,10 +1,10 @@
 # Discord Bot Setup Guide
 
-This guide will help you set up and run the Kratix Foundry Discord Bot.
+This guide will help you set up and run the Foundry Platform Discord Bot.
 
 ## Prerequisites
 
-1.  **Kubernetes Cluster**: You need access to a cluster where the Kratix Foundry Promises are installed.
+1.  **Kubernetes Cluster**: You need access to a cluster where the Foundry Platform kro ResourceGraphDefinitions (RGDs) are installed.
 2.  **Discord Bot Token**: Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications).
     - Enable **Server Members Intent** and **Message Content Intent** under the "Bot" tab.
     - Copy the `Token`.
@@ -14,8 +14,8 @@ This guide will help you set up and run the Kratix Foundry Discord Bot.
 
 1.  **Clone the Repository**:
     ```bash
-    git clone https://github.com/your-repo/kratix-foundry.git
-    cd kratix-foundry/discord-bot
+    git clone https://github.com/you-randomly/foundry-platform.git
+    cd foundry-platform/discord-bot
     ```
 
 2.  **Create a Virtual Environment**:

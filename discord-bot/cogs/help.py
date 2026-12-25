@@ -67,7 +67,7 @@ class HelpCog(commands.Cog):
             inline=False
         )
         
-        embed.set_footer(text='Powered by Kratix Foundry Platform')
+        embed.set_footer(text='Powered by Foundry Platform')
         
         await interaction.response.send_message(embed=embed, ephemeral=True)
 

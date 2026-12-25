@@ -1,6 +1,6 @@
 # Planned Features
 
-This document outlines future enhancements for the Kratix Foundry platform.
+This document outlines future enhancements for Foundry Platform.
 
 ---
 
@@ -36,16 +36,9 @@ stateDiagram-v2
 
 ### Player Session Monitoring (Implemented ✅)
 
-- **Real-time monitor**: A sidecar container queries Foundry's `/api/status` endpoint every 60 seconds.
-- **Enhanced Visibility**: Surfaces player count and `activeWorld` (world name) in `FoundryInstance.status`.
-- **Status Patching**: Updates the Kratix resource status directly via the Kubernetes API.
-
-```yaml
-status:
-  isActive: true
-  connectedPlayers: 3
-  lastPlayerActivity: "2025-12-22T16:30:00Z"
-```
+- **Real-time monitor**: A sidecar container (`lib/foundry_lib/sidecar_monitor.py`) queries Foundry's `/api/status` endpoint and inspects active connections.
+- **Lease coordination**: Uses player and activity state to decide when a license `Lease` can safely be released during a switchover.
+- **Presence prompt**: Reverse proxy (`lib/foundry_lib/proxy.py`) displays an interactive "Are you still there?" prompt during contended switches.
 
 ---
 
@@ -62,22 +55,24 @@ status:
 ## Discord Integration (Implemented ✅)
 
 > [!TIP]
-> Located in `discord-bot/` within this monorepo, sharing `lib/foundry_lib`.
+> Located in `discord-bot/` as a standalone Python package.
 
 ### Bot Commands
 
 | Command | Description |
 |---------|-------------|
-| `/vtt-status [<instance>]` | Show instance status (active/standby, players, version) |
-| `/vtt-create <name> [options]` | Create a new FoundryInstance |
-| `/vtt-delete <name>` | Mark instance for deletion (default: X days grace period) |
-| `/vtt-update <name> [subcommands]` | Update instance configuration |
+| `/vtt-status [<instance>]` | Show instance status (active/standby, Lease holder, version) |
+| `/vtt-create <name> [options]` | Create a new `FoundryInstance` |
+| `/vtt-delete <name>` | Delete an instance you created |
+| `/vtt-update <name> [subcommands]` | Update instance configuration or switch active instance |
+| `/vtt-backup <instance>` | Request a backup archive sent via DM with signed download link |
+| `/vtt-password` | Show or rotate admin passwords |
 
 ### Ownership & RBAC
 
 - **License Ownership**: Discord users can own licenses
-- **Instance Ownership**: Instances owned by users via license association
-- **Discord RBAC**: 
+- **Instance Ownership**: Instances owned by users via labels/annotations
+- **Discord RBAC**:
   - Grant others permission to use licenses
   - Allow others to activate/manage instances
   - Role-based access (e.g., "Foundry Admin" role)
@@ -141,29 +136,23 @@ spec:
 |----------|---------|------------|
 | 🟢 High | Foundry version selection | Low |
 | 🟢 High | Volume modes (basic) | Medium |
-| ✅ Done | Player session monitoring | Medium |
+| ✅ Done | Player session monitoring & Lease coordination | Medium |
 | 🟡 Medium | Status page activation button | Low |
-| ✅ Done | Discord bot (basic commands) | Medium |
+| ✅ Done | Discord bot (status, create, update, backup, password, delete) | Medium |
 | 🔴 Low | Volume state transitions | High |
 | 🔴 Low | Discord RBAC & ownership | High |
 | 🔴 Low | License controls & inheritance | High |
 
 ---
 
-## Technical Considerations
+## Technical Status
 
-### Bash vs Python SDK
-
-### Python SDK Migration (Complete ✅)
-
-The platform has been successfully migrated to the Python Kratix SDK.
+The platform runs on **kro ResourceGraphDefinitions** with a Python sidecar monitor/proxy and a standalone Discord bot.
 
 | Feature | Status | Implementation |
 |---------|--------|----------------|
-| Volume state machine | In Progress | Ready for implementation in `lib/foundry_lib/` |
-| Foundry API calls | Complete ✅ | Powered by `requests` in `lib/foundry_lib/foundry_api.py` |
-| Discord integration | Complete ✅ | Modular Cog-based bot in `discord-bot/` |
-| Unit testing | Ready | Logic is now testable via `pytest` |
-
-> [!IMPORTANT]
-> The sidecar monitor now provides high-frequency updates that weren't possible with the previous architecture.
+| Volume state machine | Planned | Not yet implemented |
+| Foundry API calls | Complete ✅ | `lib/foundry_lib/foundry_api.py` |
+| Sidecar monitor, proxy, presence, backup | Complete ✅ | `lib/foundry_lib/` & `sidecar/Dockerfile` |
+| Discord integration | Complete ✅ | Standalone Cog-based bot in `discord-bot/` |
+| Unit testing | Active ✅ | `python3 -m unittest discover -s tests -v` |

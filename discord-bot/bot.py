@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Kratix Foundry Discord Bot
+Foundry Platform Discord Bot
 
-A Discord bot for managing Foundry VTT instances via Kratix.
+A Discord bot for managing Foundry VTT instances via kro.
 This is the main entry point that loads all cog modules.
 """
 

@@ -1,6 +1,6 @@
 # Discord Bot Deployment
 #
-# Deploys the Kratix Foundry Discord bot for managing Foundry VTT instances.
+# Deploys the Foundry Platform Discord bot for managing Foundry VTT instances.
 # Requires ExternalSecret to populate discord-bot-secrets with DISCORD_BOT_TOKEN.
 
 apiVersion: v1
